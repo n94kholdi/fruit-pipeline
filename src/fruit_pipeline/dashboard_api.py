@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Iterator, Literal
@@ -28,6 +30,12 @@ from fruit_pipeline.camera_calibration.models import CalibrationError
 from fruit_pipeline.integrated_pipeline import media_source_stem, normalize_to_resolution
 from fruit_pipeline.live import FruitLiveReporter
 from fruit_pipeline.pallet_geometry.pallet_config import PalletTypeConfig
+from fruit_pipeline.pipeline import resolve_device
+from fruit_pipeline.segmentation.sam_manager import (
+    clear_sam_model_cache,
+    env_flag,
+    get_sam_model_manager,
+)
 
 
 DATA_DIR = Path(os.getenv("FRUIT_PIPELINE_DATA_DIR", "outputs/dashboard")).resolve()
@@ -38,14 +46,43 @@ PALLET_CONFIG = Path(os.getenv("FRUIT_PIPELINE_PALLET_CONFIG", "config/pallet_ty
 DETECTOR_WEIGHTS = os.getenv("FRUIT_PIPELINE_DETECTOR_WEIGHTS", "models/yolo11x.pt")
 SAM_CHECKPOINT = os.getenv("FRUIT_PIPELINE_SAM_CHECKPOINT", "models/sam_vit_l_0b3195.pth")
 DEVICE = os.getenv("FRUIT_PIPELINE_DEVICE", "cpu")
+SAM_MODEL_TYPE = os.getenv("FRUIT_PIPELINE_SAM_MODEL_TYPE", "vit_l")
+SAM_USE_FP16 = env_flag("FRUIT_PIPELINE_SAM_USE_FP16", True)
+SAM_USE_COMPILE = env_flag("FRUIT_PIPELINE_SAM_TORCH_COMPILE", False)
+SAM_USE_SDPA_ATTENTION = env_flag("FRUIT_PIPELINE_SAM_SDPA_ATTENTION", False)
+SAM_PRELOAD = env_flag("FRUIT_PIPELINE_PRELOAD", False)
+SAM_AUTO_RELEASE_GPU = env_flag("FRUIT_PIPELINE_AUTO_RELEASE_GPU", True)
 MAX_UPLOAD_BYTES = int(os.getenv("FRUIT_PIPELINE_MAX_UPLOAD_BYTES", str(1024**3)))
 WORKERS = max(1, int(os.getenv("FRUIT_PIPELINE_JOB_WORKERS", "1")))
 MAX_CAPTURED_CALIBRATION_FRAMES = 300
+logger = logging.getLogger(__name__)
 
 for directory in (CALIBRATION_DIR, INPUT_DIR, JOB_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Tarebar Fruit Pipeline API", version="1.0.0")
+def preload_sam_model() -> None:
+    """Populate the process-wide GPU cache before the first inference request."""
+    if not Path(SAM_CHECKPOINT).is_file():
+        logger.warning("SAM startup preload skipped; checkpoint is missing: %s", SAM_CHECKPOINT)
+        return
+    get_sam_model_manager(
+        SAM_CHECKPOINT,
+        model_type=SAM_MODEL_TYPE,
+        device=resolve_device(DEVICE),
+        use_fp16=SAM_USE_FP16,
+        use_compile=SAM_USE_COMPILE,
+        use_sdpa_attention=SAM_USE_SDPA_ATTENTION,
+    )
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if SAM_PRELOAD:
+        preload_sam_model()
+    yield
+
+
+app = FastAPI(title="Tarebar Fruit Pipeline API", version="1.0.0", lifespan=_lifespan)
 origins = [item.strip() for item in os.getenv("FRUIT_PIPELINE_CORS_ORIGINS", "http://localhost:3000").split(",") if item.strip()]
 app.add_middleware(
     CORSMiddleware,
@@ -80,7 +117,13 @@ class FruitJobRequest(BaseModel):
     min_pallet_overlap: float = Field(default=0.5, ge=0, le=1)
     resize_to_calibration: bool = True
     allow_unsafe_resize: bool = False
+    estimate_from_masks: bool = False
     max_frames: int | None = Field(default=None, ge=1)
+    # The current dashboard uses interval mode: SAM-only inference at a
+    # user-selected timestamp, with static masks between runs. Legacy preserves
+    # the former detector/tracker-oriented controls for an opt-in rollback.
+    processing_mode: Literal["interval", "legacy"] = "interval"
+    inference_interval_minutes: int = Field(default=10, ge=1, le=60)
     # "sam_only" (default): no detector -- SAM's own automatic mask generator
     # proposes and segments every fruit. "detector": the original detector +
     # box-prompted-SAM pipeline.
@@ -310,16 +353,24 @@ def _artifact_url(job_id: str, path: Path) -> str:
 def _result_payload(job_id: str, output_dir: Path, source: str | Path) -> dict[str, object]:
     summary_path = output_dir / f"{media_source_stem(source)}_summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary["job_id"] = job_id
     if "://" in str(source):
         # Do not expose camera credentials that may be embedded in the stream URL.
         summary["source"] = "live-stream"
     frames = summary.get("frames", [])
+    job_root = (JOB_DIR / job_id).resolve()
     for frame in frames:
         artifact_dir = Path(frame["artifact_dir"])
-        stem = Path(frame["source_image"]).stem
+        source_image = Path(frame["source_image"])
+        stem = source_image.stem
         overlay = artifact_dir / f"{stem}_measurement_debug.png"
         if overlay.is_file():
             frame["measurement_overlay_url"] = _artifact_url(job_id, overlay)
+        if source_image.is_file() and job_root in source_image.resolve().parents:
+            frame["frame_image_url"] = _artifact_url(job_id, source_image.resolve())
+        frame_result_json = artifact_dir / f"{stem}_result.json"
+        if frame_result_json.is_file() and job_root in frame_result_json.resolve().parents:
+            frame["frame_result_url"] = _artifact_url(job_id, frame_result_json.resolve())
     summary["summary_url"] = _artifact_url(job_id, summary_path)
     return summary
 
@@ -392,6 +443,7 @@ def _run_fruit_job(job_id: str, request: FruitJobRequest, source: str | Path) ->
         encoding="utf-8",
     )
     pallet_config = _pallet_config_for_job(job_dir, request)
+    inference_mode = "sam_only" if request.processing_mode == "interval" else request.inference_mode
     command = [
         sys.executable, "-m", "fruit_pipeline.integrated_cli",
         "--image", str(source),
@@ -405,13 +457,19 @@ def _run_fruit_job(job_id: str, request: FruitJobRequest, source: str | Path) ->
         "--frame-step", str(request.frame_step),
         "--min-pallet-overlap", str(request.min_pallet_overlap),
         "--sam-checkpoint", SAM_CHECKPOINT,
+        "--sam-model-type", SAM_MODEL_TYPE,
         "--device", DEVICE,
-        "--inference-mode", request.inference_mode,
+        "--inference-mode", inference_mode,
         "--live-job-dir", str(job_dir),
         "--live-job-id", job_id,
         "-v",
     ]
-    if request.inference_mode == "detector":
+    if request.processing_mode == "interval":
+        command += [
+            "--static-mask-refresh-seconds",
+            str(request.inference_interval_minutes * 60),
+        ]
+    if inference_mode == "detector":
         command += [
             "--detector-weights", DETECTOR_WEIGHTS,
             "--sam-batch-size", "1",
@@ -429,29 +487,26 @@ def _run_fruit_job(job_id: str, request: FruitJobRequest, source: str | Path) ->
         command.append("--resize-to-calibration")
     if request.allow_unsafe_resize:
         command.append("--allow-unsafe-resize")
+    if request.estimate_from_masks:
+        command.append("--estimate-from-masks")
     if request.max_frames is not None:
         command.extend(["--max-frames", str(request.max_frames)])
     try:
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        with jobs_lock:
-            job_processes[job_id] = process
-        if cancel_path.is_file():
-            process.terminate()
-        stdout, stderr = process.communicate()
-        with jobs_lock:
-            job_processes.pop(job_id, None)
-        log = (stdout + "\n" + stderr).strip()
-        (JOB_DIR / job_id / "pipeline.log").write_text(log + "\n", encoding="utf-8")
+        # Run inside the API process so its startup-loaded SAM weights remain
+        # resident on the GPU and are reused by later jobs. The manager
+        # serializes SAM's mutable predictor state when WORKERS > 1.
+        from fruit_pipeline.integrated_cli import main as run_integrated_cli
+
+        return_code = run_integrated_cli(command[3:])
         if cancel_path.is_file():
             _finish_cancelled(job_id, reporter)
             return
-        if process.returncode != 0:
-            raise RuntimeError(log[-4000:] or f"Pipeline exited with code {process.returncode}")
+        if return_code != 0:
+            raise RuntimeError(f"Pipeline exited with code {return_code}")
+        (JOB_DIR / job_id / "pipeline.log").write_text(
+            "Pipeline ran in the persistent in-process model runtime; see service logs.\n",
+            encoding="utf-8",
+        )
         result = _result_payload(job_id, output_dir, source)
         if cancel_path.is_file():
             _finish_cancelled(job_id, reporter)
@@ -459,13 +514,45 @@ def _run_fruit_job(job_id: str, request: FruitJobRequest, source: str | Path) ->
         _write_job(job_id, status="completed", result=result, error=None)
         reporter.emit("job_completed", status="completed", progress=100.0)
     except Exception as exc:
-        with jobs_lock:
-            job_processes.pop(job_id, None)
         if cancel_path.is_file():
             _finish_cancelled(job_id, reporter)
         else:
             _write_job(job_id, status="failed", error=str(exc))
             reporter.emit("job_failed", status="failed", message=str(exc))
+    finally:
+        if SAM_AUTO_RELEASE_GPU:
+            unloaded = clear_sam_model_cache()
+            if unloaded:
+                logger.info("Released %d SAM model instance(s) after job %s", unloaded, job_id)
+        try:
+            import gc
+            import torch
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+        except Exception:
+            pass
+
+
+@app.post("/api/v1/gpu/release")
+def release_gpu_memory() -> dict[str, object]:
+    """Explicitly release cached SAM models and free GPU memory for sequential services."""
+    with jobs_lock:
+        active_jobs = [
+            jid
+            for jid, record in jobs.items()
+            if record.get("status") in {"queued", "running", "cancelling"}
+        ]
+    if active_jobs:
+        raise HTTPException(
+            409,
+            f"Cannot release GPU memory while fruit jobs are active: {', '.join(active_jobs)}",
+        )
+    unloaded = clear_sam_model_cache()
+    return {"data": {"released": True, "unloaded_models": unloaded}}
 
 
 @app.get("/health")
@@ -474,7 +561,7 @@ def health() -> dict[str, object]:
     sam_exists = Path(SAM_CHECKPOINT).is_file()
     return {
         "status": "ok",
-        "models_ready": detector_exists and sam_exists,
+        "models_ready": sam_exists,
         "models": {
             "detector": detector_exists,
             "sam": sam_exists,
@@ -688,8 +775,13 @@ def create_fruit_job(request: FruitJobRequest) -> dict[str, object]:
     except CalibrationError as exc:
         raise HTTPException(404, str(exc)) from exc
     _validate_requested_pallet(request)
+    effective_inference_mode = (
+        "sam_only" if request.processing_mode == "interval" else request.inference_mode
+    )
     required_models = (
-        (SAM_CHECKPOINT,) if request.inference_mode == "sam_only" else (DETECTOR_WEIGHTS, SAM_CHECKPOINT)
+        (SAM_CHECKPOINT,)
+        if effective_inference_mode == "sam_only"
+        else (DETECTOR_WEIGHTS, SAM_CHECKPOINT)
     )
     missing_models = [path for path in required_models if not Path(path).is_file()]
     if missing_models:
@@ -698,7 +790,11 @@ def create_fruit_job(request: FruitJobRequest) -> dict[str, object]:
             "Required model files are not mounted: " + ", ".join(missing_models),
         )
     request.camera_id = camera_id
-    if source_type == "stream" and request.max_frames is None:
+    if (
+        source_type == "stream"
+        and request.processing_mode == "legacy"
+        and request.max_frames is None
+    ):
         request.max_frames = 100
     job_id = uuid.uuid4().hex
     _write_job(
@@ -710,6 +806,13 @@ def create_fruit_job(request: FruitJobRequest) -> dict[str, object]:
         pallet_type=request.pallet_type,
         pallet_width_mm=request.pallet_width_mm,
         pallet_length_mm=request.pallet_length_mm,
+        processing_mode=request.processing_mode,
+        inference_interval_minutes=(
+            request.inference_interval_minutes
+            if request.processing_mode == "interval"
+            else None
+        ),
+        measurement_mode="estimated" if request.estimate_from_masks else "calibrated",
     )
     future = executor.submit(_run_fruit_job, job_id, request, sources[0])
     with jobs_lock:

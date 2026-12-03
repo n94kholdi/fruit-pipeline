@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from time import monotonic
 from typing import Callable
 from urllib.parse import urlsplit
 
@@ -24,17 +25,24 @@ from fruit_pipeline.pallet_geometry.detector import (
     PalletDetector,
     PalletGeometryError,
 )
-from fruit_pipeline.pipeline import PipelineConfig, load_models, run_pipeline
+from fruit_pipeline.pipeline import PipelineConfig, load_models, mask_to_polygons, run_pipeline
 from fruit_pipeline.sam_only_pipeline import SamOnlyConfig
 from fruit_pipeline.sam_only_pipeline import load_models as load_sam_only_models
 from fruit_pipeline.sam_only_pipeline import run_sam_only_pipeline
 from fruit_pipeline.segmentation.sam import FruitInstance
+from fruit_pipeline.segmentation.video_segmentation import (
+    VideoFrameTimings,
+    VideoSegmentationConfig,
+    VideoSegmentationManager,
+)
 from fruit_pipeline.size_estimation.manual_selection import load_points, select_points
 from fruit_pipeline.size_estimation.pipeline import (
     SizeEstimationConfig,
     SizeEstimationPipeline,
     SizeEstimationResult,
+    draw_measurement_overlay,
 )
+from fruit_pipeline.visualization.rendering import draw_overlays
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +86,7 @@ class IntegratedPipelineConfig:
     input_rotation: str = "auto"
     reuse_pallet_selection: bool = False
     min_pallet_overlap: float = 0.5
+    video_segmentation: VideoSegmentationConfig = field(default_factory=VideoSegmentationConfig)
 
     def __post_init__(self) -> None:
         if (self.detection is None) == (self.sam_only is None):
@@ -104,6 +113,9 @@ class FrameResult:
     sizing: SizeEstimationResult
     artifact_dir: str
     full_image_num_fruits: int
+    used_sam: bool = True
+    sam_ms: float = 0.0
+    tracking_ms: float = 0.0
 
     @property
     def num_fruits(self) -> int:
@@ -111,18 +123,44 @@ class FrameResult:
 
     def to_dict(self) -> dict[str, object]:
         measurements = {item.fruit_id: item for item in self.sizing.measurements}
+        corners_px = [
+            [round(float(point[0]), 2), round(float(point[1]), 2)]
+            for point in self.sizing.pallet_detection.corners_px
+        ]
+        height, width = (int(value) for value in self.sizing.calibration.resolution[::-1])
+        if self.instances:
+            mask_shape = np.asarray(self.instances[0].mask).shape
+            if len(mask_shape) == 2:
+                height, width = int(mask_shape[0]), int(mask_shape[1])
+        frame_id = (
+            f"frame_{self.frame_index:06d}"
+            if self.frame_index is not None
+            else Path(self.source_image).stem
+        )
         return {
+            "frame_id": frame_id,
             "source_image": self.source_image,
             "frame_index": self.frame_index,
             "timestamp_ms": self.timestamp_ms,
+            "image_width": width,
+            "image_height": height,
             "num_fruits": self.num_fruits,
             "full_image_num_fruits": self.full_image_num_fruits,
             "num_measured_fruits": len(measurements),
+            "measurement_mode": self.sizing.measurement_mode,
             "pallet_type": self.sizing.pallet_detection.pallet_type,
             "pallet_confidence": self.sizing.pallet_detection.confidence,
+            "pallet_polygon": corners_px,
             "artifact_dir": self.artifact_dir,
+            "used_sam": self.used_sam,
+            "sam_ms": round(self.sam_ms, 2),
+            "tracking_ms": round(self.tracking_ms, 2),
             "fruits": [
-                _fruit_record(instance, measurements.get(instance.instance_id))
+                _fruit_record(
+                    instance,
+                    measurements.get(instance.instance_id),
+                    pallet_corners_px=self.sizing.pallet_detection.corners_px,
+                )
                 for instance in self.instances
             ],
         }
@@ -157,12 +195,25 @@ class MediaResult:
         }
 
     def to_dict(self) -> dict[str, object]:
+        pallet_polygon = (
+            [
+                [round(float(point[0]), 2), round(float(point[1]), 2)]
+                for point in self.frames[0].sizing.pallet_detection.corners_px
+            ]
+            if self.frames
+            else []
+        )
         return {
+            "contract_version": 1,
             "source": self.source,
             "pallet_selection_path": self.pallet_selection_path,
+            "pallet_polygon": pallet_polygon,
             "processed_frame_count": len(self.frames),
             "total_fruit_observations": self.num_fruits,
             "average_fruit_size_mm": self.average_size_mm,
+            "measurement_mode": (
+                self.frames[0].sizing.measurement_mode if self.frames else "calibrated"
+            ),
             "frames": [frame.to_dict() for frame in self.frames],
         }
 
@@ -174,11 +225,28 @@ class MediaResult:
 
 
 def _fruit_record(
-    instance: FruitInstance, measurement: FruitMeasurement | None
+    instance: FruitInstance,
+    measurement: FruitMeasurement | None,
+    *,
+    pallet_corners_px: np.ndarray | None = None,
 ) -> dict[str, object]:
+    mask_bool = np.asarray(instance.mask, dtype=bool)
+    mask_area = int(mask_bool.sum())
+    pallet_overlap: float | None = None
+    inside_pallet = True
+    if pallet_corners_px is not None and mask_bool.ndim == 2 and mask_area > 0:
+        pallet_mask = np.zeros(mask_bool.shape, dtype=np.uint8)
+        cv2.fillConvexPoly(pallet_mask, np.round(pallet_corners_px).astype(np.int32), 1)
+        overlap = int(np.count_nonzero(mask_bool & pallet_mask.astype(bool))) / mask_area
+        pallet_overlap = round(float(overlap), 4)
+        inside_pallet = overlap > 0.0
     return {
         "fruit_id": instance.instance_id,
         "box": [round(float(value), 2) for value in instance.box],
+        "mask_polygon": mask_to_polygons(mask_bool),
+        "mask_area": mask_area,
+        "inside_pallet": inside_pallet,
+        "pallet_overlap": pallet_overlap,
         "category_name": instance.category_name,
         "detector_score": round(float(instance.detector_score), 4),
         "sam_score": round(float(instance.sam_score), 4),
@@ -252,6 +320,7 @@ class IntegratedFruitSizingPipeline:
         self._frame_processed = frame_processed
         self._sizing_pipeline: SizeEstimationPipeline | None = None
         self._calibration_resolution: tuple[int, int] | None = None
+        self._video_segmentation_manager: VideoSegmentationManager | None = None
 
     def prepare_pallet(self, image_bgr: np.ndarray) -> PalletDetector:
         """Load or collect pallet corners, validate them, and save a preview.
@@ -340,6 +409,16 @@ class IntegratedFruitSizingPipeline:
             processing_path = input_dir / f"{path.stem}.png"
             if not cv2.imwrite(str(processing_path), image):
                 raise OSError(f"Cannot write normalized input: {processing_path}")
+        else:
+            output_root = Path(self.config.output_dir).resolve()
+            try:
+                path.resolve().relative_to(output_root)
+            except ValueError:
+                input_dir = output_root / "normalized_inputs"
+                input_dir.mkdir(parents=True, exist_ok=True)
+                processing_path = input_dir / path.name
+                if not cv2.imwrite(str(processing_path), image):
+                    raise OSError(f"Cannot write normalized input: {processing_path}")
         self.prepare_pallet(image)
         self._ensure_models(str(processing_path))
         frame = self._process_frame(
@@ -356,12 +435,15 @@ class IntegratedFruitSizingPipeline:
 
     def run_video(self, video_path: str | Path) -> MediaResult:
         source = str(video_path)
+        is_live_stream = "://" in source
         stem = media_source_stem(source)
         capture = cv2.VideoCapture(source)
         if not capture.isOpened():
             raise FileNotFoundError(f"Cannot open video or stream: {source}")
 
         frames: list[FrameResult] = []
+        interval_mode = self.config.video_segmentation.static_mask_refresh_seconds is not None
+        self._video_segmentation_manager = VideoSegmentationManager(self.config.video_segmentation)
         try:
             ok, first_frame = capture.read()
             if not ok or first_frame is None:
@@ -382,33 +464,97 @@ class IntegratedFruitSizingPipeline:
             )
             if total_sampled_frames is not None and self.config.max_frames is not None:
                 total_sampled_frames = min(total_sampled_frames, self.config.max_frames)
+            if interval_mode:
+                # Interval results count SAM refreshes, not the lightweight
+                # previews that reuse the preceding masks.
+                total_sampled_frames = None
 
             frame_index = 0
             frame = first_frame
             ok = True
+            stream_started = monotonic()
+            last_interval_result: FrameResult | None = None
             while ok:
                 if frame_index % self.config.frame_step == 0:
                     processing_frame = self._normalize_frame(frame)
+                    timestamp_ms = _finite_float_or_none(capture.get(cv2.CAP_PROP_POS_MSEC))
+                    scheduler_seconds = (
+                        monotonic() - stream_started
+                        if is_live_stream
+                        else (timestamp_ms or 0.0) / 1000.0
+                    )
                     artifact_dir = (
                         Path(self.config.output_dir)
                         / "frames"
                         / f"frame_{frame_index:06d}"
                     )
-                    artifact_dir.mkdir(parents=True, exist_ok=True)
                     frame_path = artifact_dir / f"{stem}_frame_{frame_index:06d}.jpg"
-                    if not cv2.imwrite(str(frame_path), processing_frame):
-                        raise OSError(f"Cannot write sampled frame: {frame_path}")
+
+                    def discover_current_frame() -> list[FruitInstance]:
+                        artifact_dir.mkdir(parents=True, exist_ok=True)
+                        if not cv2.imwrite(str(frame_path), processing_frame):
+                            raise OSError(f"Cannot write sampled frame: {frame_path}")
+                        return self._discover_instances(frame_path, artifact_dir)
+
+                    # Preserve the legacy artifact contract. Interval mode only
+                    # writes a frame when the manager actually requests SAM.
+                    if not interval_mode:
+                        artifact_dir.mkdir(parents=True, exist_ok=True)
+                        if not cv2.imwrite(str(frame_path), processing_frame):
+                            raise OSError(f"Cannot write sampled frame: {frame_path}")
+                    full_image_instances, frame_timings = self._video_segmentation_manager.process(
+                        processing_frame,
+                        run_sam=(
+                            discover_current_frame
+                            if interval_mode
+                            else lambda: self._discover_instances(frame_path, artifact_dir)
+                        ),
+                        timestamp_seconds=scheduler_seconds,
+                    )
+                    if interval_mode and not frame_timings.used_sam:
+                        if last_interval_result is None:
+                            raise RuntimeError("Static SAM result is unavailable before the first SAM run")
+                        preview_result = replace(
+                            last_interval_result,
+                            frame_index=frame_index,
+                            timestamp_ms=timestamp_ms,
+                            sizing=replace(last_interval_result.sizing, debug_overlay=None),
+                            used_sam=False,
+                            sam_ms=0.0,
+                            tracking_ms=0.0,
+                        )
+                        self._notify_frame(
+                            preview_result,
+                            self._render_interval_preview(
+                                processing_frame,
+                                last_interval_result,
+                            ),
+                            len(frames),
+                            None,
+                        )
+                        ok, frame = capture.read()
+                        frame_index += 1
+                        continue
                     frame_result = self._process_frame(
                         processing_frame,
                         frame_path,
                         frame_index,
-                        _finite_float_or_none(capture.get(cv2.CAP_PROP_POS_MSEC)),
+                        timestamp_ms,
                         artifact_dir,
+                        full_image_instances=full_image_instances,
+                        frame_timings=frame_timings,
                     )
-                    frames.append(frame_result)
+                    if not interval_mode or frame_result.used_sam:
+                        frames.append(frame_result)
+                    if interval_mode:
+                        last_interval_result = frame_result
                     self._notify_frame(
                         frame_result,
-                        processing_frame,
+                        (
+                            self._render_interval_preview(processing_frame, frame_result)
+                            if interval_mode
+                            else processing_frame
+                        ),
                         len(frames),
                         total_sampled_frames,
                     )
@@ -422,6 +568,21 @@ class IntegratedFruitSizingPipeline:
         result = MediaResult(source, str(self.config.pallet_selection_path), frames)
         result.save(Path(self.config.output_dir) / f"{stem}_summary.json")
         return result
+
+    @staticmethod
+    def _render_interval_preview(
+        current_frame: np.ndarray,
+        sam_result: FrameResult,
+    ) -> np.ndarray:
+        """Render the latest SAM result over the current, changing video frame."""
+        if sam_result.sizing.debug_overlay is not None:
+            return draw_measurement_overlay(
+                current_frame,
+                sam_result.sizing.pallet_detection,
+                sam_result.instances,
+                sam_result.sizing.measurements,
+            )
+        return draw_overlays(current_frame, sam_result.instances)
 
     def _notify_frame(
         self,
@@ -478,6 +639,31 @@ class IntegratedFruitSizingPipeline:
             model_config = replace(self.config.detection, image_path=image_path)
             self.detector, self.sam_predictor = self._model_loader(model_config)
 
+    def _discover_instances(self, image_path: Path, artifact_dir: Path) -> list[FruitInstance]:
+        """Run the configured backend (SAM-only or detector+SAM) on one image.
+
+        This is the only place that actually calls SAM to *discover* new
+        instances; video mode gates calls to it through
+        ``VideoSegmentationManager`` so it does not run on every frame.
+        """
+        if self.config.inference_mode == "sam_only":
+            inference_config = replace(
+                self.config.sam_only,
+                image_path=str(image_path),
+                output_dir=str(artifact_dir),
+            )
+            return self._sam_only_runner(inference_config, generator=self.sam_generator)
+        detection_config = replace(
+            self.config.detection,
+            image_path=str(image_path),
+            output_dir=str(artifact_dir),
+        )
+        return self._detection_runner(
+            detection_config,
+            detector=self.detector,
+            sam_predictor=self.sam_predictor,
+        )
+
     def _process_frame(
         self,
         image_bgr: np.ndarray,
@@ -485,29 +671,13 @@ class IntegratedFruitSizingPipeline:
         frame_index: int | None,
         timestamp_ms: float | None,
         artifact_dir: Path,
+        *,
+        full_image_instances: list[FruitInstance] | None = None,
+        frame_timings: VideoFrameTimings | None = None,
     ) -> FrameResult:
         artifact_dir.mkdir(parents=True, exist_ok=True)
-        if self.config.inference_mode == "sam_only":
-            inference_config = replace(
-                self.config.sam_only,
-                image_path=str(image_path),
-                output_dir=str(artifact_dir),
-            )
-            full_image_instances = self._sam_only_runner(
-                inference_config,
-                generator=self.sam_generator,
-            )
-        else:
-            detection_config = replace(
-                self.config.detection,
-                image_path=str(image_path),
-                output_dir=str(artifact_dir),
-            )
-            full_image_instances = self._detection_runner(
-                detection_config,
-                detector=self.detector,
-                sam_predictor=self.sam_predictor,
-            )
+        if full_image_instances is None:
+            full_image_instances = self._discover_instances(image_path, artifact_dir)
         pallet_detection = self.pallet_detector.detect(image_bgr)
         if pallet_detection is None:
             raise PalletGeometryError("No pallet detected while filtering fruit")
@@ -534,6 +704,9 @@ class IntegratedFruitSizingPipeline:
             sizing=sizing_result,
             artifact_dir=str(artifact_dir),
             full_image_num_fruits=len(full_image_instances),
+            used_sam=frame_timings.used_sam if frame_timings is not None else True,
+            sam_ms=frame_timings.sam_ms if frame_timings is not None else 0.0,
+            tracking_ms=frame_timings.tracking_ms if frame_timings is not None else 0.0,
         )
         result_path = artifact_dir / f"{image_path.stem}_result.json"
         result_path.write_text(json.dumps(frame_result.to_dict(), indent=2) + "\n", encoding="utf-8")

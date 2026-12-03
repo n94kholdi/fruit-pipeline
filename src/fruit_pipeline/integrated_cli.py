@@ -15,6 +15,8 @@ from fruit_pipeline.integrated_pipeline import (
 )
 from fruit_pipeline.live import FruitLiveReporter
 from fruit_pipeline.sam_only_pipeline import SamOnlyConfig
+from fruit_pipeline.segmentation.tracking import TRACKER_TYPES
+from fruit_pipeline.segmentation.video_segmentation import VideoSegmentationConfig
 from fruit_pipeline.size_estimation.pipeline import SizeEstimationConfig
 
 INFERENCE_MODES = ("sam_only", "detector")
@@ -136,6 +138,11 @@ def build_parser():
     )
     sizing.add_argument("--min-pallet-confidence", type=float, default=0.5)
     sizing.add_argument(
+        "--estimate-from-masks",
+        action="store_true",
+        help="Return plausible mask-relative fruit sizes instead of calibrated physical measurements.",
+    )
+    sizing.add_argument(
         "--reuse-pallet-selection",
         action="store_true",
         help="Reuse an existing --pallet-selection instead of selecting the pallet at the start of this run.",
@@ -193,6 +200,34 @@ def build_parser():
         type=int,
         help="Optional maximum number of sampled video frames to process.",
     )
+    video.add_argument(
+        "--tracking-enabled",
+        action="store_true",
+        default=None,
+        help="Track masks between SAM refreshes instead of running SAM on every sampled "
+        "frame (default: env FRUIT_PIPELINE_TRACKING_ENABLED, currently false). Best for "
+        "fixed/near-fixed camera streams.",
+    )
+    video.add_argument(
+        "--sam-refresh-interval",
+        type=int,
+        default=None,
+        help="Sampled frames between SAM refresh runs when tracking is enabled "
+        "(default: env FRUIT_PIPELINE_SAM_REFRESH_INTERVAL, currently 30).",
+    )
+    video.add_argument(
+        "--tracker-type",
+        choices=TRACKER_TYPES,
+        default=None,
+        help="Tracker implementation used between SAM refreshes "
+        "(default: env FRUIT_PIPELINE_TRACKER_TYPE, currently optical_flow).",
+    )
+    video.add_argument(
+        "--static-mask-refresh-seconds",
+        type=float,
+        help="Run SAM on the first frame and again after this many seconds of media/stream time; "
+        "reuse the exact masks between refreshes without tracking.",
+    )
     live = parser.add_argument_group("dashboard live reporting")
     live.add_argument("--live-job-dir", help="Dashboard job directory for live events and preview.")
     live.add_argument("--live-job-id", help="Dashboard job identifier used in live events.")
@@ -235,6 +270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             crop_overlap_ratio=args.crop_overlap_ratio,
             crop_n_points_downscale_factor=args.crop_n_points_downscale_factor,
             min_mask_region_area=args.min_mask_region_area,
+            sam_use_fp16=args.sam_fp16,
             min_mask_area=args.min_mask_area,
             border_filter_enabled=not args.no_border_filter,
             border_touch_ratio=args.border_touch_ratio,
@@ -254,7 +290,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_calibration_error=args.max_calibration_error,
         debug=not args.no_size_debug,
         rectified_pixels_per_mm=args.rectified_pixels_per_mm,
+        estimate_from_masks=args.estimate_from_masks,
     )
+    video_segmentation_kwargs = {}
+    if args.tracking_enabled is not None:
+        video_segmentation_kwargs["tracking_enabled"] = args.tracking_enabled
+    if args.sam_refresh_interval is not None:
+        video_segmentation_kwargs["sam_refresh_interval"] = args.sam_refresh_interval
+    if args.tracker_type is not None:
+        video_segmentation_kwargs["tracker_type"] = args.tracker_type
+    if args.static_mask_refresh_seconds is not None:
+        video_segmentation_kwargs["static_mask_refresh_seconds"] = args.static_mask_refresh_seconds
+        # The interval dashboard mode is explicitly tracker-free, even when a
+        # deployment has enabled the legacy tracker through environment vars.
+        video_segmentation_kwargs["tracking_enabled"] = False
+
     config = IntegratedPipelineConfig(
         detection=detection_config,
         sam_only=sam_only_config,
@@ -270,6 +320,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         input_rotation=args.input_rotation,
         reuse_pallet_selection=args.reuse_pallet_selection,
         min_pallet_overlap=args.min_pallet_overlap,
+        video_segmentation=VideoSegmentationConfig(**video_segmentation_kwargs),
     )
     reporter = None
     if args.live_job_dir or args.live_job_id:
@@ -280,6 +331,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     def publish_frame(frame_result, preview, processed_count, total_count):
         if reporter is None:
             return
+        if (Path(args.live_job_dir) / "cancel.requested").is_file():
+            raise InterruptedError("Fruit-analysis job cancellation requested")
+        measurements = frame_result.sizing.measurements
+        average_size = (
+            {
+                "width": sum(item.width_mm for item in measurements) / len(measurements),
+                "length": sum(item.length_mm for item in measurements) / len(measurements),
+                "equivalent_diameter": sum(
+                    item.equivalent_diameter_mm for item in measurements
+                ) / len(measurements),
+            }
+            if measurements
+            else None
+        )
         reporter.publish_frame(
             preview,
             frame_index=frame_result.frame_index,
@@ -288,6 +353,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             total_sampled_frames=total_count,
             num_fruits=frame_result.num_fruits,
             num_measured_fruits=len(frame_result.sizing.measurements),
+            inference_refreshed=frame_result.used_sam,
+            average_fruit_size_mm=average_size,
+            fruits=[item.to_dict() for item in measurements],
         )
 
     result = IntegratedFruitSizingPipeline(

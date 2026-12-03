@@ -24,6 +24,106 @@ def _fruit_job_request(**changes):
     return dashboard_api.FruitJobRequest(**values)
 
 
+def test_startup_preloads_the_persistent_sam_manager(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "sam.pth"
+    checkpoint.touch()
+    calls = []
+    monkeypatch.setattr(dashboard_api, "SAM_CHECKPOINT", str(checkpoint))
+    monkeypatch.setattr(dashboard_api, "SAM_MODEL_TYPE", "vit_l")
+    monkeypatch.setattr(dashboard_api, "SAM_USE_FP16", True)
+    monkeypatch.setattr(dashboard_api, "SAM_USE_COMPILE", False)
+    monkeypatch.setattr(dashboard_api, "SAM_USE_SDPA_ATTENTION", False)
+    monkeypatch.setattr(dashboard_api, "DEVICE", "cpu")
+    monkeypatch.setattr(
+        dashboard_api,
+        "get_sam_model_manager",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+
+    dashboard_api.preload_sam_model()
+
+    assert calls == [
+        (
+            (str(checkpoint),),
+            {
+                "model_type": "vit_l",
+                "device": "cpu",
+                "use_fp16": True,
+                "use_compile": False,
+                "use_sdpa_attention": False,
+            },
+        )
+    ]
+
+
+def test_fruit_job_runs_in_process_to_reuse_startup_model(tmp_path, monkeypatch):
+    from fruit_pipeline import integrated_cli
+
+    calls = []
+    source = tmp_path / "input.jpg"
+    source.touch()
+    monkeypatch.setattr(dashboard_api, "JOB_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(dashboard_api, "CALIBRATION_DIR", tmp_path / "calibrations")
+    monkeypatch.setattr(dashboard_api, "PALLET_CONFIG", tmp_path / "pallet_types.yaml")
+    monkeypatch.setattr(dashboard_api, "SAM_CHECKPOINT", "/models/sam_vit_b_01ec64.pth")
+    monkeypatch.setattr(dashboard_api, "SAM_MODEL_TYPE", "vit_b")
+    monkeypatch.setattr(integrated_cli, "main", lambda argv: calls.append(argv) or 0)
+    monkeypatch.setattr(
+        dashboard_api,
+        "_result_payload",
+        lambda job_id, output_dir, source: {"job_id": job_id},
+    )
+    with dashboard_api.jobs_lock:
+        dashboard_api.jobs.clear()
+        dashboard_api.job_processes.clear()
+    dashboard_api._write_job("job-in-process", kind="fruit_analysis", status="queued")
+
+    dashboard_api._run_fruit_job("job-in-process", _fruit_job_request(), source)
+
+    assert calls and calls[0][0:2] == ["--image", str(source)]
+    assert calls[0][calls[0].index("--sam-checkpoint") + 1] == "/models/sam_vit_b_01ec64.pth"
+    assert calls[0][calls[0].index("--sam-model-type") + 1] == "vit_b"
+    assert calls[0][calls[0].index("--static-mask-refresh-seconds") + 1] == "600"
+    assert dashboard_api._job("job-in-process")["status"] == "completed"
+    assert "job-in-process" not in dashboard_api.job_processes
+
+
+def test_estimated_job_passes_mask_sizing_flag(tmp_path, monkeypatch):
+    from fruit_pipeline import integrated_cli
+
+    calls = []
+    source = tmp_path / "input.jpg"
+    source.touch()
+    monkeypatch.setattr(dashboard_api, "JOB_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(dashboard_api, "CALIBRATION_DIR", tmp_path / "calibrations")
+    monkeypatch.setattr(dashboard_api, "PALLET_CONFIG", tmp_path / "pallet_types.yaml")
+    monkeypatch.setattr(integrated_cli, "main", lambda argv: calls.append(argv) or 0)
+    monkeypatch.setattr(dashboard_api, "_result_payload", lambda *_args: {})
+    with dashboard_api.jobs_lock:
+        dashboard_api.jobs.clear()
+    dashboard_api._write_job("estimated-job", kind="fruit_analysis", status="queued")
+
+    dashboard_api._run_fruit_job(
+        "estimated-job",
+        _fruit_job_request(estimate_from_masks=True),
+        source,
+    )
+
+    assert "--estimate-from-masks" in calls[0]
+
+
+def test_interval_job_validation_is_bounded_to_one_hour():
+    import pytest
+    from pydantic import ValidationError
+
+    assert _fruit_job_request(inference_interval_minutes=1).inference_interval_minutes == 1
+    assert _fruit_job_request(inference_interval_minutes=60).inference_interval_minutes == 60
+    with pytest.raises(ValidationError):
+        _fruit_job_request(inference_interval_minutes=0)
+    with pytest.raises(ValidationError):
+        _fruit_job_request(inference_interval_minutes=61)
+
+
 def test_custom_pallet_dimensions_create_a_job_scoped_config(tmp_path):
     request = _fruit_job_request(
         pallet_type="custom",
@@ -72,7 +172,32 @@ def test_result_payload_exposes_average_and_overlay(tmp_path, monkeypatch):
     result = dashboard_api._result_payload(job_id, output, source)
 
     assert result["total_fruit_observations"] == 2
+    assert result["job_id"] == job_id
     assert result["frames"][0]["measurement_overlay_url"].endswith("fruit_measurement_debug.png")
+
+
+def test_release_gpu_memory_endpoint_unloads_models_when_no_job_is_active(monkeypatch):
+    with dashboard_api.jobs_lock:
+        dashboard_api.jobs.clear()
+    monkeypatch.setattr(dashboard_api, "clear_sam_model_cache", lambda: 1)
+
+    response = dashboard_api.release_gpu_memory()
+
+    assert response == {"data": {"released": True, "unloaded_models": 1}}
+
+
+def test_release_gpu_memory_endpoint_rejects_when_job_is_running(tmp_path, monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(dashboard_api, "JOB_DIR", tmp_path)
+    with dashboard_api.jobs_lock:
+        dashboard_api.jobs.clear()
+    dashboard_api._write_job("active-job", status="running")
+
+    with pytest.raises(HTTPException) as exc_info:
+        dashboard_api.release_gpu_memory()
+    assert exc_info.value.status_code == 409
 
 
 def test_safe_name_rejects_path_segments():

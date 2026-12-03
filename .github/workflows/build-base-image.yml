@@ -5,7 +5,8 @@ name: Build fruit-pipeline base image
 # never on push, so ordinary application commits reuse the published image.
 #
 # Rebuild it only when PyTorch, torchvision, CUDA, or the Python base image
-# changes -- see docker/base/README.md -- then update the FROM tag in Dockerfile.
+# changes, then update the FROM tag in Dockerfile if necessary.
+
 on:
   workflow_dispatch:
     inputs:
@@ -30,16 +31,21 @@ jobs:
   build-and-push-base:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: docker/setup-buildx-action@v3
+
       - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Lowercase image name
         run: echo "IMAGE_NAME=$(echo '${{ env.IMAGE_NAME }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
       - uses: docker/build-push-action@v6
         with:
           context: docker/base
