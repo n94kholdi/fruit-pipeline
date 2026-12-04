@@ -105,6 +105,33 @@ def test_image_pipeline_selects_pallet_before_models_and_returns_sizes(tmp_path)
     assert (tmp_path / "output/fruit_result.json").is_file()
 
 
+def test_shared_crop_inference_restores_full_frame_coordinates_for_sizing(tmp_path):
+    source = tmp_path / "frame.jpg"
+    crop = tmp_path / "pallet_crop.png"
+    cv2.imwrite(str(source), np.zeros((240, 160, 3), np.uint8))
+    cv2.imwrite(str(crop), np.zeros((201, 101, 3), np.uint8))
+    config = replace(
+        _config(tmp_path, source),
+        inference_crop=crop,
+        inference_crop_box=(10, 10, 111, 211),
+    )
+
+    def infer(config, detector, sam_predictor):
+        assert Path(config.image_path) == crop
+        mask = np.zeros((201, 101), dtype=bool)
+        mask[30:71, 20:41] = True
+        return [FruitInstance(1, [20, 30, 41, 71], 0.9, "fruit", 0.8, mask)]
+
+    result = IntegratedFruitSizingPipeline(
+        config, detector=object(), sam_predictor=object(), detection_runner=infer,
+    ).run(source)
+
+    fruit = result.frames[0].to_dict()["fruits"][0]
+    assert fruit["box"] == [30, 40, 51, 81]
+    assert fruit["mask_area"] == 861
+    assert fruit["size"]["width_mm"] == 20.0
+
+
 def test_video_pipeline_processes_every_tenth_frame(tmp_path, monkeypatch):
     video_path = tmp_path / "fruit.mp4"
     video_path.touch()

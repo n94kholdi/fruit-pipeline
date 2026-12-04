@@ -485,8 +485,9 @@ JSON under `FRUIT_PIPELINE_DATA_DIR`, prepares the first image/video frame for
 four-corner pallet selection, and runs `fruit-size-pipeline` as a background
 job. A live stream input also stores a normalized `preview.jpg`. Set
 `use_captured_frame: true` on `POST /api/v1/jobs` to run the job on that stored
-frame instead of reopening the stream; the parallel dashboard mode uses this to
-feed the exact same frame to the counting and quality models. `Dockerfile`
+frame. The combined live dashboard also sets `crop_to_pallet: true` to save a
+lossless `pallet_crop.png` job artifact. SAM and Qwen use that same crop, and
+sizing maps the SAM masks back to the original frame coordinates. `Dockerfile`
 packages the same API for CI/CD without embedding model weights. At deployment time, mount a host directory at `/models` containing:
 
 ```text
