@@ -128,6 +128,10 @@ class FruitJobRequest(BaseModel):
     # proposes and segments every fruit. "detector": the original detector +
     # box-prompted-SAM pipeline.
     inference_mode: Literal["sam_only", "detector"] = "sam_only"
+    # Parallel live processing captures one normalized frame first, then runs
+    # fruit sizing on that exact frame while the quality model reads the same
+    # frame. Sequential live processing keeps reading the stream.
+    use_captured_frame: bool = False
 
 
 class StreamInputRequest(BaseModel):
@@ -763,11 +767,18 @@ def create_fruit_job(request: FruitJobRequest) -> dict[str, object]:
             raise HTTPException(500, "Live stream input metadata is invalid") from exc
         if stream_metadata.get("camera_id") != camera_id:
             raise HTTPException(409, "The selected calibration does not match the live camera")
-        stream_url = stream_metadata.get("stream_url")
-        if not isinstance(stream_url, str):
-            raise HTTPException(500, "Live stream input metadata is invalid")
-        sources = [stream_url]
-        source_type = "stream"
+        if request.use_captured_frame:
+            captured_frame = input_folder / "preview.jpg"
+            if not captured_frame.is_file():
+                raise HTTPException(404, "Captured live frame is not available")
+            sources = [captured_frame]
+            source_type = "captured_frame"
+        else:
+            stream_url = stream_metadata.get("stream_url")
+            if not isinstance(stream_url, str):
+                raise HTTPException(500, "Live stream input metadata is invalid")
+            sources = [stream_url]
+            source_type = "stream"
     if len(sources) != 1:
         raise HTTPException(404, "Uploaded or live input not found")
     try:
