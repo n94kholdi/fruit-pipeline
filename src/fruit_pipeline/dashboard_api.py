@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -118,6 +118,7 @@ class FruitJobRequest(BaseModel):
     min_pallet_overlap: float = Field(default=0.5, ge=0, le=1)
     resize_to_calibration: bool = True
     allow_unsafe_resize: bool = False
+    input_rotation: Literal["auto", "none", "clockwise", "counterclockwise", "180"] = "auto"
     estimate_from_masks: bool = False
     max_frames: int | None = Field(default=None, ge=1)
     # The current dashboard uses interval mode: SAM-only inference at a
@@ -498,6 +499,8 @@ def _run_fruit_job(
         command.append("--resize-to-calibration")
     if request.allow_unsafe_resize:
         command.append("--allow-unsafe-resize")
+    if request.input_rotation != "auto":
+        command.extend(["--input-rotation", request.input_rotation])
     if request.estimate_from_masks:
         command.append("--estimate-from-masks")
     if request.max_frames is not None:
@@ -753,6 +756,17 @@ def create_stream_input(request: StreamInputRequest) -> dict[str, object]:
             "source_type": "stream",
         }
     }
+
+
+@app.delete("/api/v1/stream-inputs/{input_id}", status_code=204)
+def delete_stream_input(input_id: str) -> Response:
+    """Remove a captured stream input once a scheduled job has consumed it."""
+    _safe_name(input_id, "input id")
+    input_dir = INPUT_DIR / input_id
+    if not input_dir.is_dir():
+        raise HTTPException(404, "Input not found")
+    shutil.rmtree(input_dir, ignore_errors=True)
+    return Response(status_code=204)
 
 
 @app.get("/api/v1/inputs/{input_id}/preview")
