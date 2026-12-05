@@ -22,6 +22,10 @@ dependencies = [
 [project.optional-dependencies]
 api = [
     "fastapi>=0.110,<1",
+    # FastAPI 0.165 passes version and logger_provider positionally to
+    # opentelemetry._logs.get_logger(). OpenTelemetry 1.46 made those arguments
+    # keyword-only, which makes every request fail with a TypeError.
+    "opentelemetry-api<1.46",
     "python-multipart>=0.0.9,<1",
     "uvicorn[standard]>=0.27,<1",
 ]

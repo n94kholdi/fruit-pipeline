@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import cv2
 import numpy as np
+import pytest
 
 from fruit_pipeline import dashboard_api
 from fruit_pipeline.live import FruitLiveReporter
@@ -252,6 +253,60 @@ def test_preview_and_event_streams_expose_persisted_updates(tmp_path, monkeypatc
     assert preview_chunk.startswith(b"--frame\r\nContent-Type: image/jpeg")
     assert "event: preview_updated" in event_chunk
     assert '"frame_index":0' in event_chunk
+
+
+@pytest.mark.parametrize("crop_to_pallet", [False, True])
+def test_captured_frame_job_uses_the_shared_normalized_preview(tmp_path, monkeypatch, crop_to_pallet):
+    input_dir = tmp_path / "inputs" / "input-01"
+    input_dir.mkdir(parents=True)
+    (input_dir / "stream.json").write_text(
+        json.dumps({"camera_id": "camera-01", "stream_url": "rtsp://mediamtx:8554/camera-01"}),
+        encoding="utf-8",
+    )
+    preview = input_dir / "preview.jpg"
+    cv2.imwrite(str(preview), np.full((240, 160, 3), 200, np.uint8))
+    checkpoint = tmp_path / "sam.pth"
+    checkpoint.touch()
+    submitted = []
+
+    monkeypatch.setattr(dashboard_api, "INPUT_DIR", tmp_path / "inputs")
+    monkeypatch.setattr(dashboard_api, "JOB_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(dashboard_api, "CALIBRATION_DIR", tmp_path / "calibrations")
+    monkeypatch.setattr(dashboard_api, "SAM_CHECKPOINT", str(checkpoint))
+    monkeypatch.setattr(dashboard_api, "_validate_requested_pallet", lambda _request: None)
+    monkeypatch.setattr(
+        dashboard_api.CalibrationStore,
+        "load",
+        lambda _store, _camera_id: SimpleNamespace(resolution=(160, 240)),
+    )
+    monkeypatch.setattr(
+        dashboard_api,
+        "executor",
+        SimpleNamespace(submit=lambda *args: submitted.append(args)),
+    )
+    with dashboard_api.jobs_lock:
+        dashboard_api.jobs.clear()
+
+    response = dashboard_api.create_fruit_job(
+        _fruit_job_request(
+            input_id="input-01", use_captured_frame=True, crop_to_pallet=crop_to_pallet,
+            corners=[{"x": 30, "y": 10}, {"x": 110, "y": 10}, {"x": 110, "y": 210}, {"x": 10, "y": 210}],
+        )
+    )
+
+    assert response["data"]["source_type"] == "captured_frame"
+    assert submitted[0][3] == preview
+    if crop_to_pallet:
+        job = response["data"]
+        assert job["input_id"] == "input-01"
+        assert job["crop_box"] == submitted[0][4] == (10, 10, 111, 211)
+        crop_path = dashboard_api.artifact(job["id"], "pallet_crop.png").path
+        crop = cv2.imread(str(crop_path))
+        assert crop.shape == (201, 101, 3)
+        assert crop[0, 0].tolist() == [0, 0, 0]
+        assert crop[0, 20].tolist() == [200, 200, 200]
+    else:
+        assert submitted[0][4] is None
 
 
 def test_create_stream_input_captures_normalized_preview_and_keeps_source_private(tmp_path, monkeypatch):

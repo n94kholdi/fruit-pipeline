@@ -137,6 +137,8 @@ def build_parser():
         "--pallet-selection without opening the interactive selector.",
     )
     sizing.add_argument("--min-pallet-confidence", type=float, default=0.5)
+    sizing.add_argument("--inference-crop", type=Path)
+    sizing.add_argument("--inference-crop-box", type=int, nargs=4)
     sizing.add_argument(
         "--estimate-from-masks",
         action="store_true",
@@ -320,6 +322,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         input_rotation=args.input_rotation,
         reuse_pallet_selection=args.reuse_pallet_selection,
         min_pallet_overlap=args.min_pallet_overlap,
+        inference_crop=args.inference_crop,
+        inference_crop_box=tuple(args.inference_crop_box) if args.inference_crop_box else None,
         video_segmentation=VideoSegmentationConfig(**video_segmentation_kwargs),
     )
     reporter = None

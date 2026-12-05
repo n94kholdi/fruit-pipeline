@@ -87,8 +87,12 @@ class IntegratedPipelineConfig:
     reuse_pallet_selection: bool = False
     min_pallet_overlap: float = 0.5
     video_segmentation: VideoSegmentationConfig = field(default_factory=VideoSegmentationConfig)
+    inference_crop: Path | None = None
+    inference_crop_box: tuple[int, int, int, int] | None = None
 
     def __post_init__(self) -> None:
+        if (self.inference_crop is None) != (self.inference_crop_box is None):
+            raise ValueError("Inference crop and its frame coordinates must be supplied together")
         if (self.detection is None) == (self.sam_only is None):
             raise ValueError(
                 "IntegratedPipelineConfig requires exactly one of 'detection' or 'sam_only'"
@@ -421,12 +425,31 @@ class IntegratedFruitSizingPipeline:
                     raise OSError(f"Cannot write normalized input: {processing_path}")
         self.prepare_pallet(image)
         self._ensure_models(str(processing_path))
+        crop_instances = None
+        # Inference uses the shared crop, while calibration and report overlays
+        # still use the coordinates of the original camera frame.
+        if self.config.inference_crop is not None and self.config.inference_crop_box is not None:
+            x1, y1, x2, y2 = self.config.inference_crop_box
+            height, width = image.shape[:2]
+            if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+                raise ValueError("Inference crop coordinates must be inside the sizing frame")
+            crop_instances = []
+            for instance in self._discover_instances(self.config.inference_crop, Path(self.config.output_dir)):
+                full_mask = np.zeros((height, width), dtype=bool)
+                full_mask[y1:y2, x1:x2] = instance.mask
+                left, top, right, bottom = instance.box
+                crop_instances.append(replace(
+                    instance,
+                    box=[left + x1, top + y1, right + x1, bottom + y1],
+                    mask=full_mask,
+                ))
         frame = self._process_frame(
             image,
             processing_path,
             None,
             None,
             Path(self.config.output_dir),
+            full_image_instances=crop_instances,
         )
         self._notify_frame(frame, image, 1, 1)
         result = MediaResult(str(path), str(self.config.pallet_selection_path), [frame])

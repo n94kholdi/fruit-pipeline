@@ -19,6 +19,7 @@ from typing import Annotated, Iterator, Literal
 from urllib.parse import urlsplit
 
 import cv2
+import numpy as np
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
@@ -128,6 +129,11 @@ class FruitJobRequest(BaseModel):
     # proposes and segments every fruit. "detector": the original detector +
     # box-prompted-SAM pipeline.
     inference_mode: Literal["sam_only", "detector"] = "sam_only"
+    # Parallel live processing captures one normalized frame first, then runs
+    # fruit sizing on that exact frame while the quality model reads the same
+    # frame. Sequential live processing keeps reading the stream.
+    use_captured_frame: bool = False
+    crop_to_pallet: bool = False
 
 
 class StreamInputRequest(BaseModel):
@@ -423,7 +429,12 @@ def _pallet_config_for_job(job_dir: Path, request: FruitJobRequest) -> Path:
     return destination
 
 
-def _run_fruit_job(job_id: str, request: FruitJobRequest, source: str | Path) -> None:
+def _run_fruit_job(
+    job_id: str,
+    request: FruitJobRequest,
+    source: str | Path,
+    crop_box: tuple[int, int, int, int] | None = None,
+) -> None:
     job_dir = JOB_DIR / job_id
     reporter = FruitLiveReporter(job_dir, job_id)
     cancel_path = job_dir / "cancel.requested"
@@ -491,6 +502,11 @@ def _run_fruit_job(job_id: str, request: FruitJobRequest, source: str | Path) ->
         command.append("--estimate-from-masks")
     if request.max_frames is not None:
         command.extend(["--max-frames", str(request.max_frames)])
+    if crop_box is not None:
+        command.extend([
+            "--inference-crop", str(job_dir / "pallet_crop.png"),
+            "--inference-crop-box", *map(str, crop_box),
+        ])
     try:
         # Run inside the API process so its startup-loaded SAM weights remain
         # resident on the GPU and are reused by later jobs. The manager
@@ -748,6 +764,30 @@ def input_preview(input_id: str):
     return FileResponse(path, media_type="image/jpeg")
 
 
+def _write_pallet_crop(
+    source: Path, corners: list[Point], destination: Path,
+) -> tuple[int, int, int, int]:
+    frame = cv2.imread(str(source))
+    if frame is None:
+        raise HTTPException(422, "Could not read the captured live frame")
+    height, width = frame.shape[:2]
+    points = np.array([(point.x, point.y) for point in corners], dtype=np.float64)
+    if not np.isfinite(points).all() or (points > [width, height]).any():
+        raise HTTPException(422, "Pallet corners must be inside the captured frame")
+    polygon = np.round(points).astype(np.int32)
+    if not cv2.isContourConvex(polygon) or cv2.contourArea(polygon) == 0:
+        raise HTTPException(422, "Pallet corners must form a convex quadrilateral")
+    x, y, crop_width, crop_height = cv2.boundingRect(polygon)
+    right, bottom = min(x + crop_width, width), min(y + crop_height, height)
+    crop = frame[y:bottom, x:right]
+    mask = np.zeros(crop.shape[:2], dtype=np.uint8)
+    cv2.fillConvexPoly(mask, polygon - np.array([x, y], dtype=np.int32), 255)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(destination), cv2.bitwise_and(crop, crop, mask=mask)):
+        raise HTTPException(500, "Could not save the shared pallet crop")
+    return x, y, right, bottom
+
+
 @app.post("/api/v1/jobs", status_code=202)
 def create_fruit_job(request: FruitJobRequest) -> dict[str, object]:
     input_id = _safe_name(request.input_id, "input id")
@@ -763,13 +803,22 @@ def create_fruit_job(request: FruitJobRequest) -> dict[str, object]:
             raise HTTPException(500, "Live stream input metadata is invalid") from exc
         if stream_metadata.get("camera_id") != camera_id:
             raise HTTPException(409, "The selected calibration does not match the live camera")
-        stream_url = stream_metadata.get("stream_url")
-        if not isinstance(stream_url, str):
-            raise HTTPException(500, "Live stream input metadata is invalid")
-        sources = [stream_url]
-        source_type = "stream"
+        if request.use_captured_frame:
+            captured_frame = input_folder / "preview.jpg"
+            if not captured_frame.is_file():
+                raise HTTPException(404, "Captured live frame is not available")
+            sources = [captured_frame]
+            source_type = "captured_frame"
+        else:
+            stream_url = stream_metadata.get("stream_url")
+            if not isinstance(stream_url, str):
+                raise HTTPException(500, "Live stream input metadata is invalid")
+            sources = [stream_url]
+            source_type = "stream"
     if len(sources) != 1:
         raise HTTPException(404, "Uploaded or live input not found")
+    if request.crop_to_pallet and source_type != "captured_frame":
+        raise HTTPException(422, "A shared pallet crop requires a captured live frame")
     try:
         CalibrationStore(CALIBRATION_DIR).load(camera_id)
     except CalibrationError as exc:
@@ -797,6 +846,15 @@ def create_fruit_job(request: FruitJobRequest) -> dict[str, object]:
     ):
         request.max_frames = 100
     job_id = uuid.uuid4().hex
+    crop_box = None
+    crop_metadata = {}
+    if request.crop_to_pallet:
+        crop_path = JOB_DIR / job_id / "pallet_crop.png"
+        crop_box = _write_pallet_crop(Path(sources[0]), request.corners, crop_path)
+        crop_metadata = {
+            "crop_box": crop_box,
+            "input_id": input_id,
+        }
     _write_job(
         job_id,
         kind="fruit_analysis",
@@ -813,8 +871,9 @@ def create_fruit_job(request: FruitJobRequest) -> dict[str, object]:
             else None
         ),
         measurement_mode="estimated" if request.estimate_from_masks else "calibrated",
+        **crop_metadata,
     )
-    future = executor.submit(_run_fruit_job, job_id, request, sources[0])
+    future = executor.submit(_run_fruit_job, job_id, request, sources[0], crop_box)
     with jobs_lock:
         job_futures[job_id] = future
     return {"data": _job(job_id)}
