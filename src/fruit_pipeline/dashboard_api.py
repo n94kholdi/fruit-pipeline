@@ -46,7 +46,7 @@ JOB_DIR = DATA_DIR / "jobs"
 DETECTION_CROPS_DIR = Path(
     os.getenv("FRUIT_PIPELINE_DETECTION_CROPS_DIR", DATA_DIR / "detections")
 ).resolve()
-DETECTION_CROPS_ENABLED = env_flag("FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS", True)
+DETECTION_CROPS_ENABLED = env_flag("FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS", False)
 PALLET_CONFIG = Path(os.getenv("FRUIT_PIPELINE_PALLET_CONFIG", "config/pallet_types.yaml")).resolve()
 DETECTOR_WEIGHTS = os.getenv("FRUIT_PIPELINE_DETECTOR_WEIGHTS", "models/yolo11x.pt")
 SAM_CHECKPOINT = os.getenv("FRUIT_PIPELINE_SAM_CHECKPOINT", "models/sam_vit_l_0b3195.pth")
@@ -374,6 +374,7 @@ def _result_payload(job_id: str, output_dir: Path, source: str | Path) -> dict[s
         summary["source"] = "live-stream"
     frames = summary.get("frames", [])
     job_root = (JOB_DIR / job_id).resolve()
+    preview_url: str | None = None
     for frame in frames:
         artifact_dir = Path(frame["artifact_dir"])
         source_image = Path(frame["source_image"])
@@ -386,6 +387,15 @@ def _result_payload(job_id: str, output_dir: Path, source: str | Path) -> dict[s
         frame_result_json = artifact_dir / f"{stem}_result.json"
         if frame_result_json.is_file() and job_root in frame_result_json.resolve().parents:
             frame["frame_result_url"] = _artifact_url(job_id, frame_result_json.resolve())
+        # Prefer the annotated measurement overlay: one image showing every
+        # detected fruit of the frame, same rendering the live dashboard uses.
+        preview_url = (
+            frame.get("measurement_overlay_url")
+            or frame.get("frame_image_url")
+            or preview_url
+        )
+    if preview_url is not None:
+        summary["preview_url"] = preview_url
     summary["summary_url"] = _artifact_url(job_id, summary_path)
     return summary
 

@@ -490,9 +490,9 @@ lossless `pallet_crop.png` job artifact. SAM and Qwen use that same crop, and
 sizing maps the SAM masks back to the original frame coordinates. `Dockerfile`
 packages the same API for CI/CD without embedding model weights.
 
-Detection capture is on by default. Set `save_detection_crops: false` on
+Detection capture is off by default. Set `save_detection_crops: true` on
 `POST /api/v1/jobs`, or deployment-wide
-`FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS=false`, to disable it. Each job frame
+`FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS=true`, to enable it. Each job frame
 writes one folder per camera under `FRUIT_PIPELINE_DETECTION_CROPS_DIR`
 (default `<FRUIT_PIPELINE_DATA_DIR>/detections`):
 
@@ -509,7 +509,13 @@ The same capture is available from the CLI with `--detection-crops-dir`; add
 newest 5 captured frames per camera and deletes older crops and index lines;
 change it with `--detection-crops-keep-last N` or
 `FRUIT_PIPELINE_DETECTION_CROPS_KEEP_LAST=N` (`0` keeps everything). Capture is
-best-effort and never fails the report job. At deployment time, mount a host directory at `/models` containing:
+best-effort and never fails the report job.
+
+Every job result also carries a top-level `preview_url`. It points to the last
+frame's annotated measurement overlay: one image with boxes, masks, and sizes
+for all detected fruits, matching the live dashboard preview. Scheduled
+sampling runs store that URL and skip per-fruit crop files entirely.
+At deployment time, mount a host directory at `/models` containing:
 
 ```text
 yolo11x.pt

@@ -175,6 +175,7 @@ def test_result_payload_exposes_average_and_overlay(tmp_path, monkeypatch):
     assert result["total_fruit_observations"] == 2
     assert result["job_id"] == job_id
     assert result["frames"][0]["measurement_overlay_url"].endswith("fruit_measurement_debug.png")
+    assert result["preview_url"].endswith("fruit_measurement_debug.png")
 
 
 def test_release_gpu_memory_endpoint_unloads_models_when_no_job_is_active(monkeypatch):
