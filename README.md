@@ -490,11 +490,11 @@ lossless `pallet_crop.png` job artifact. SAM and Qwen use that same crop, and
 sizing maps the SAM masks back to the original frame coordinates. `Dockerfile`
 packages the same API for CI/CD without embedding model weights.
 
-Set `save_detection_crops: true` on `POST /api/v1/jobs` (or deployment-wide
-`FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS=true`) to keep every detection's model
-output for the scheduled report runs. Each job frame writes one folder per
-camera under `FRUIT_PIPELINE_DETECTION_CROPS_DIR` (default
-`<FRUIT_PIPELINE_DATA_DIR>/detections`):
+Detection capture is on by default. Set `save_detection_crops: false` on
+`POST /api/v1/jobs`, or deployment-wide
+`FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS=false`, to disable it. Each job frame
+writes one folder per camera under `FRUIT_PIPELINE_DETECTION_CROPS_DIR`
+(default `<FRUIT_PIPELINE_DATA_DIR>/detections`):
 
 ```text
 <root>/<camera_id>/<YYYY-MM-DD>/<HHMMSS_ffffff>_<frame_label>/

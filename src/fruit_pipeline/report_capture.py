@@ -67,9 +67,6 @@ def capture_detections(
     if keep_last is not None and keep_last < 1:
         raise ValueError("keep_last must be at least 1, or None for no retention limit")
 
-    if keep_last is not None and keep_last < 1:
-        raise ValueError("keep_last must be at least 1, or None for no retention limit")
-
     root = Path(root)
     stamp = timestamp or datetime.now()
     frame_name = safe_folder_name(
