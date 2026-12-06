@@ -105,6 +105,37 @@ def test_image_pipeline_selects_pallet_before_models_and_returns_sizes(tmp_path)
     assert (tmp_path / "output/fruit_result.json").is_file()
 
 
+def test_image_pipeline_captures_per_camera_detection_outputs(tmp_path):
+    image_path = tmp_path / "fruit.jpg"
+    cv2.imwrite(str(image_path), np.zeros((240, 160, 3), np.uint8))
+    config = replace(
+        _config(tmp_path, image_path),
+        detection_crops_dir=tmp_path / "captures",
+    )
+
+    IntegratedFruitSizingPipeline(
+        config,
+        model_loader=lambda _config: (object(), object()),
+        detection_runner=_fake_detection_runner,
+    ).run(image_path)
+
+    camera_root = tmp_path / "captures" / "cam_001"
+    frame_records = list(camera_root.rglob("frame.json"))
+    assert len(frame_records) == 1
+    payload = json.loads(frame_records[0].read_text(encoding="utf-8"))
+    assert payload["camera_id"] == "cam_001"
+    assert payload["inference_mode"] == "detector"
+    assert payload["num_detections"] == 1
+    detection = payload["detections"][0]
+    assert detection["fruit_id"] == 1
+    assert detection["size"]["width_mm"] == 20.0
+    assert (frame_records[0].parent / detection["crop_file"]).is_file()
+    log_lines = (frame_records[0].parent.parent / "detections.jsonl").read_text(
+        encoding="utf-8"
+    ).splitlines()
+    assert len(log_lines) == 1
+
+
 def test_shared_crop_inference_restores_full_frame_coordinates_for_sizing(tmp_path):
     source = tmp_path / "frame.jpg"
     crop = tmp_path / "pallet_crop.png"

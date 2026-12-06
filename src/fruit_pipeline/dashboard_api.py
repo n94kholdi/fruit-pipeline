@@ -43,6 +43,10 @@ DATA_DIR = Path(os.getenv("FRUIT_PIPELINE_DATA_DIR", "outputs/dashboard")).resol
 CALIBRATION_DIR = DATA_DIR / "calibrations"
 INPUT_DIR = DATA_DIR / "inputs"
 JOB_DIR = DATA_DIR / "jobs"
+DETECTION_CROPS_DIR = Path(
+    os.getenv("FRUIT_PIPELINE_DETECTION_CROPS_DIR", DATA_DIR / "detections")
+).resolve()
+DETECTION_CROPS_ENABLED = env_flag("FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS", False)
 PALLET_CONFIG = Path(os.getenv("FRUIT_PIPELINE_PALLET_CONFIG", "config/pallet_types.yaml")).resolve()
 DETECTOR_WEIGHTS = os.getenv("FRUIT_PIPELINE_DETECTOR_WEIGHTS", "models/yolo11x.pt")
 SAM_CHECKPOINT = os.getenv("FRUIT_PIPELINE_SAM_CHECKPOINT", "models/sam_vit_l_0b3195.pth")
@@ -135,6 +139,10 @@ class FruitJobRequest(BaseModel):
     # frame. Sequential live processing keeps reading the stream.
     use_captured_frame: bool = False
     crop_to_pallet: bool = False
+    # Write per-detection crops and model output under
+    # <FRUIT_PIPELINE_DETECTION_CROPS_DIR>/<camera_id>/. None means "use the
+    # deployment default" (env FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS).
+    save_detection_crops: bool | None = None
 
 
 class StreamInputRequest(BaseModel):
@@ -510,6 +518,13 @@ def _run_fruit_job(
             "--inference-crop", str(job_dir / "pallet_crop.png"),
             "--inference-crop-box", *map(str, crop_box),
         ])
+    save_crops = (
+        request.save_detection_crops
+        if request.save_detection_crops is not None
+        else DETECTION_CROPS_ENABLED
+    )
+    if save_crops:
+        command.extend(["--detection-crops-dir", str(DETECTION_CROPS_DIR)])
     try:
         # Run inside the API process so its startup-loaded SAM weights remain
         # resident on the GPU and are reused by later jobs. The manager
@@ -527,6 +542,8 @@ def _run_fruit_job(
             encoding="utf-8",
         )
         result = _result_payload(job_id, output_dir, source)
+        if save_crops:
+            result["detection_crops_dir"] = str(DETECTION_CROPS_DIR / request.camera_id)
         if cancel_path.is_file():
             _finish_cancelled(job_id, reporter)
             return

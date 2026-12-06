@@ -488,7 +488,28 @@ job. A live stream input also stores a normalized `preview.jpg`. Set
 frame. The combined live dashboard also sets `crop_to_pallet: true` to save a
 lossless `pallet_crop.png` job artifact. SAM and Qwen use that same crop, and
 sizing maps the SAM masks back to the original frame coordinates. `Dockerfile`
-packages the same API for CI/CD without embedding model weights. At deployment time, mount a host directory at `/models` containing:
+packages the same API for CI/CD without embedding model weights.
+
+Set `save_detection_crops: true` on `POST /api/v1/jobs` (or deployment-wide
+`FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS=true`) to keep every detection's model
+output for the scheduled report runs. Each job frame writes one folder per
+camera under `FRUIT_PIPELINE_DETECTION_CROPS_DIR` (default
+`<FRUIT_PIPELINE_DATA_DIR>/detections`):
+
+```text
+<root>/<camera_id>/<YYYY-MM-DD>/<HHMMSS_ffffff>_<frame_label>/
+  fruit_0001.jpg      # crop with mask applied, box and scores drawn
+  fruit_0001_mask.png # only with --detection-crops-save-masks
+  frame.json          # model output for every detection in the frame
+<root>/<camera_id>/<YYYY-MM-DD>/detections.jsonl
+```
+
+The same capture is available from the CLI with `--detection-crops-dir`; add
+`--detection-crops-max-per-frame` to bound disk use. Retention keeps only the
+newest 5 captured frames per camera and deletes older crops and index lines;
+change it with `--detection-crops-keep-last N` or
+`FRUIT_PIPELINE_DETECTION_CROPS_KEEP_LAST=N` (`0` keeps everything). Capture is
+best-effort and never fails the report job. At deployment time, mount a host directory at `/models` containing:
 
 ```text
 yolo11x.pt
