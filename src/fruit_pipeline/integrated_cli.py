@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Sequence
 
@@ -230,6 +231,41 @@ def build_parser():
         help="Run SAM on the first frame and again after this many seconds of media/stream time; "
         "reuse the exact masks between refreshes without tracking.",
     )
+    capture = parser.add_argument_group(
+        "model output capture",
+        description="Optional per-detection crop/log capture for scheduled report runs. "
+        "Each processed frame writes a folder per camera under --detection-crops-dir.",
+    )
+    capture.add_argument(
+        "--detection-crops-dir",
+        help="Enable capture and write per-camera detection crops plus frame JSON/JSONL "
+        "under this directory (default: env FRUIT_PIPELINE_DETECTION_CROPS_DIR, else off).",
+    )
+    capture.add_argument(
+        "--detection-crops-max-per-frame",
+        type=int,
+        help="Optional cap on saved crops per processed frame (no cap by default).",
+    )
+    capture.add_argument(
+        "--detection-crops-jpeg-quality",
+        type=int,
+        default=92,
+        help="JPEG quality for saved detection crops (default: 92).",
+    )
+    capture.add_argument(
+        "--detection-crops-save-masks",
+        action="store_true",
+        help="Also save each detection's binary mask crop as a PNG.",
+    )
+    capture.add_argument(
+        "--detection-crops-keep-last",
+        type=int,
+        default=None,
+        help="Keep only the newest N captured frames per camera and delete older "
+        "crops/logs (default: env FRUIT_PIPELINE_DETECTION_CROPS_KEEP_LAST, else 5; "
+        "0 keeps everything).",
+    )
+
     live = parser.add_argument_group("dashboard live reporting")
     live.add_argument("--live-job-dir", help="Dashboard job directory for live events and preview.")
     live.add_argument("--live-job-id", help="Dashboard job identifier used in live events.")
@@ -307,6 +343,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         # deployment has enabled the legacy tracker through environment vars.
         video_segmentation_kwargs["tracking_enabled"] = False
 
+    detection_crops_dir = args.detection_crops_dir or os.getenv(
+        "FRUIT_PIPELINE_DETECTION_CROPS_DIR"
+    )
+    if detection_crops_dir:
+        detection_crops_dir = Path(detection_crops_dir)
+        detection_crops_dir.mkdir(parents=True, exist_ok=True)
+
+    keep_last = args.detection_crops_keep_last
+    if keep_last is None:
+        try:
+            keep_last = int(os.getenv("FRUIT_PIPELINE_DETECTION_CROPS_KEEP_LAST", "5"))
+        except ValueError:
+            parser.error("FRUIT_PIPELINE_DETECTION_CROPS_KEEP_LAST must be an integer")
+    if keep_last < 0:
+        parser.error("--detection-crops-keep-last must be 0 (unlimited) or positive")
+    if keep_last == 0:
+        keep_last = None
+
     config = IntegratedPipelineConfig(
         detection=detection_config,
         sam_only=sam_only_config,
@@ -325,6 +379,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         inference_crop=args.inference_crop,
         inference_crop_box=tuple(args.inference_crop_box) if args.inference_crop_box else None,
         video_segmentation=VideoSegmentationConfig(**video_segmentation_kwargs),
+        detection_crops_dir=detection_crops_dir,
+        detection_crops_max_per_frame=args.detection_crops_max_per_frame,
+        detection_crops_jpeg_quality=args.detection_crops_jpeg_quality,
+        detection_crops_save_masks=args.detection_crops_save_masks,
+        detection_crops_keep_last=keep_last,
     )
     reporter = None
     if args.live_job_dir or args.live_job_id:

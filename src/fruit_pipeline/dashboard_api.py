@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -43,6 +43,10 @@ DATA_DIR = Path(os.getenv("FRUIT_PIPELINE_DATA_DIR", "outputs/dashboard")).resol
 CALIBRATION_DIR = DATA_DIR / "calibrations"
 INPUT_DIR = DATA_DIR / "inputs"
 JOB_DIR = DATA_DIR / "jobs"
+DETECTION_CROPS_DIR = Path(
+    os.getenv("FRUIT_PIPELINE_DETECTION_CROPS_DIR", DATA_DIR / "detections")
+).resolve()
+DETECTION_CROPS_ENABLED = env_flag("FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS", False)
 PALLET_CONFIG = Path(os.getenv("FRUIT_PIPELINE_PALLET_CONFIG", "config/pallet_types.yaml")).resolve()
 DETECTOR_WEIGHTS = os.getenv("FRUIT_PIPELINE_DETECTOR_WEIGHTS", "models/yolo11x.pt")
 SAM_CHECKPOINT = os.getenv("FRUIT_PIPELINE_SAM_CHECKPOINT", "models/sam_vit_l_0b3195.pth")
@@ -118,6 +122,7 @@ class FruitJobRequest(BaseModel):
     min_pallet_overlap: float = Field(default=0.5, ge=0, le=1)
     resize_to_calibration: bool = True
     allow_unsafe_resize: bool = False
+    input_rotation: Literal["auto", "none", "clockwise", "counterclockwise", "180"] = "auto"
     estimate_from_masks: bool = False
     max_frames: int | None = Field(default=None, ge=1)
     # The current dashboard uses interval mode: SAM-only inference at a
@@ -134,6 +139,10 @@ class FruitJobRequest(BaseModel):
     # frame. Sequential live processing keeps reading the stream.
     use_captured_frame: bool = False
     crop_to_pallet: bool = False
+    # Write per-detection crops and model output under
+    # <FRUIT_PIPELINE_DETECTION_CROPS_DIR>/<camera_id>/. None means "use the
+    # deployment default" (env FRUIT_PIPELINE_CAPTURE_DETECTION_CROPS).
+    save_detection_crops: bool | None = None
 
 
 class StreamInputRequest(BaseModel):
@@ -365,6 +374,7 @@ def _result_payload(job_id: str, output_dir: Path, source: str | Path) -> dict[s
         summary["source"] = "live-stream"
     frames = summary.get("frames", [])
     job_root = (JOB_DIR / job_id).resolve()
+    preview_url: str | None = None
     for frame in frames:
         artifact_dir = Path(frame["artifact_dir"])
         source_image = Path(frame["source_image"])
@@ -377,6 +387,15 @@ def _result_payload(job_id: str, output_dir: Path, source: str | Path) -> dict[s
         frame_result_json = artifact_dir / f"{stem}_result.json"
         if frame_result_json.is_file() and job_root in frame_result_json.resolve().parents:
             frame["frame_result_url"] = _artifact_url(job_id, frame_result_json.resolve())
+        # Prefer the annotated measurement overlay: one image showing every
+        # detected fruit of the frame, same rendering the live dashboard uses.
+        preview_url = (
+            frame.get("measurement_overlay_url")
+            or frame.get("frame_image_url")
+            or preview_url
+        )
+    if preview_url is not None:
+        summary["preview_url"] = preview_url
     summary["summary_url"] = _artifact_url(job_id, summary_path)
     return summary
 
@@ -498,6 +517,8 @@ def _run_fruit_job(
         command.append("--resize-to-calibration")
     if request.allow_unsafe_resize:
         command.append("--allow-unsafe-resize")
+    if request.input_rotation != "auto":
+        command.extend(["--input-rotation", request.input_rotation])
     if request.estimate_from_masks:
         command.append("--estimate-from-masks")
     if request.max_frames is not None:
@@ -507,6 +528,13 @@ def _run_fruit_job(
             "--inference-crop", str(job_dir / "pallet_crop.png"),
             "--inference-crop-box", *map(str, crop_box),
         ])
+    save_crops = (
+        request.save_detection_crops
+        if request.save_detection_crops is not None
+        else DETECTION_CROPS_ENABLED
+    )
+    if save_crops:
+        command.extend(["--detection-crops-dir", str(DETECTION_CROPS_DIR)])
     try:
         # Run inside the API process so its startup-loaded SAM weights remain
         # resident on the GPU and are reused by later jobs. The manager
@@ -524,6 +552,8 @@ def _run_fruit_job(
             encoding="utf-8",
         )
         result = _result_payload(job_id, output_dir, source)
+        if save_crops:
+            result["detection_crops_dir"] = str(DETECTION_CROPS_DIR / request.camera_id)
         if cancel_path.is_file():
             _finish_cancelled(job_id, reporter)
             return
@@ -753,6 +783,17 @@ def create_stream_input(request: StreamInputRequest) -> dict[str, object]:
             "source_type": "stream",
         }
     }
+
+
+@app.delete("/api/v1/stream-inputs/{input_id}", status_code=204)
+def delete_stream_input(input_id: str) -> Response:
+    """Remove a captured stream input once a scheduled job has consumed it."""
+    _safe_name(input_id, "input id")
+    input_dir = INPUT_DIR / input_id
+    if not input_dir.is_dir():
+        raise HTTPException(404, "Input not found")
+    shutil.rmtree(input_dir, ignore_errors=True)
+    return Response(status_code=204)
 
 
 @app.get("/api/v1/inputs/{input_id}/preview")

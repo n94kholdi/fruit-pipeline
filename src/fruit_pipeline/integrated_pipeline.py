@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from time import monotonic
 from typing import Callable
@@ -26,6 +27,7 @@ from fruit_pipeline.pallet_geometry.detector import (
     PalletGeometryError,
 )
 from fruit_pipeline.pipeline import PipelineConfig, load_models, mask_to_polygons, run_pipeline
+from fruit_pipeline.report_capture import capture_detections
 from fruit_pipeline.sam_only_pipeline import SamOnlyConfig
 from fruit_pipeline.sam_only_pipeline import load_models as load_sam_only_models
 from fruit_pipeline.sam_only_pipeline import run_sam_only_pipeline
@@ -89,6 +91,15 @@ class IntegratedPipelineConfig:
     video_segmentation: VideoSegmentationConfig = field(default_factory=VideoSegmentationConfig)
     inference_crop: Path | None = None
     inference_crop_box: tuple[int, int, int, int] | None = None
+    # When set, every processed frame writes its model output (per-detection
+    # crops, scores, mask area, optional masks) under this tree, one folder per
+    # camera. Intended for scheduled "general report" diagnostics.
+    detection_crops_dir: Path | None = None
+    detection_crops_max_per_frame: int | None = None
+    detection_crops_jpeg_quality: int = 92
+    detection_crops_save_masks: bool = False
+    # Keep only the newest N captured frames per camera; None disables cleanup.
+    detection_crops_keep_last: int | None = 5
 
     def __post_init__(self) -> None:
         if (self.inference_crop is None) != (self.inference_crop_box is None):
@@ -733,6 +744,7 @@ class IntegratedFruitSizingPipeline:
         )
         result_path = artifact_dir / f"{image_path.stem}_result.json"
         result_path.write_text(json.dumps(frame_result.to_dict(), indent=2) + "\n", encoding="utf-8")
+        self._capture_frame_detections(frame_result, image_bgr, image_path)
         logger.info(
             "%s: detected %d fruit(s), measured %d",
             image_path.name,
@@ -740,6 +752,61 @@ class IntegratedFruitSizingPipeline:
             len(sizing_result.measurements),
         )
         return frame_result
+
+    def _capture_frame_detections(
+        self,
+        frame_result: FrameResult,
+        image_bgr: np.ndarray,
+        image_path: Path,
+    ) -> None:
+        """Best-effort per-detection crop/log capture for report diagnostics."""
+        root = self.config.detection_crops_dir
+        if root is None:
+            return
+        frame_label = (
+            f"frame_{frame_result.frame_index:06d}"
+            if frame_result.frame_index is not None
+            else image_path.stem
+        )
+        model_info: dict[str, object] = {
+            "inference_mode": self.config.inference_mode,
+            "source_image": frame_result.source_image,
+            "frame_index": frame_result.frame_index,
+            "timestamp_ms": frame_result.timestamp_ms,
+            "used_sam": frame_result.used_sam,
+            "sam_ms": round(frame_result.sam_ms, 2),
+            "tracking_ms": round(frame_result.tracking_ms, 2),
+            "full_image_num_fruits": frame_result.full_image_num_fruits,
+            "pallet_type": frame_result.sizing.pallet_detection.pallet_type,
+            "pallet_confidence": frame_result.sizing.pallet_detection.confidence,
+        }
+        if self.config.sam_only is not None:
+            model_info["sam_checkpoint"] = self.config.sam_only.sam_checkpoint
+            model_info["sam_model_type"] = self.config.sam_only.sam_model_type
+        elif self.config.detection is not None:
+            model_info["detector_weights"] = self.config.detection.detector_weights
+        measurements = {item.fruit_id: item for item in frame_result.sizing.measurements}
+        try:
+            capture_detections(
+                root,
+                self.config.sizing.camera_id,
+                image_bgr,
+                frame_result.instances,
+                frame_info=model_info,
+                measurements=measurements,
+                frame_label=frame_label,
+                timestamp=datetime.now(),
+                jpeg_quality=self.config.detection_crops_jpeg_quality,
+                max_crops=self.config.detection_crops_max_per_frame,
+                save_masks=self.config.detection_crops_save_masks,
+                keep_last=self.config.detection_crops_keep_last,
+            )
+        except Exception:
+            logger.exception(
+                "Could not capture detection crops for camera %s (frame %s)",
+                self.config.sizing.camera_id,
+                frame_label,
+            )
 
 
 def _finite_float_or_none(value: float) -> float | None:
