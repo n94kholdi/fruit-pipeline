@@ -33,6 +33,7 @@ from fruit_pipeline.live import FruitLiveReporter
 from fruit_pipeline.pallet_geometry.pallet_config import PalletTypeConfig
 from fruit_pipeline.pipeline import resolve_device
 from fruit_pipeline.segmentation.sam_manager import (
+    cached_model_count,
     clear_sam_model_cache,
     env_flag,
     get_sam_model_manager,
@@ -55,8 +56,10 @@ SAM_MODEL_TYPE = os.getenv("FRUIT_PIPELINE_SAM_MODEL_TYPE", "vit_l")
 SAM_USE_FP16 = env_flag("FRUIT_PIPELINE_SAM_USE_FP16", True)
 SAM_USE_COMPILE = env_flag("FRUIT_PIPELINE_SAM_TORCH_COMPILE", False)
 SAM_USE_SDPA_ATTENTION = env_flag("FRUIT_PIPELINE_SAM_SDPA_ATTENTION", False)
-SAM_PRELOAD = env_flag("FRUIT_PIPELINE_PRELOAD", False)
-SAM_AUTO_RELEASE_GPU = env_flag("FRUIT_PIPELINE_AUTO_RELEASE_GPU", True)
+SAM_PRELOAD = env_flag("FRUIT_PIPELINE_PRELOAD", True)
+# S6: models stay resident between jobs. Unload is maintenance-only.
+SAM_AUTO_RELEASE_GPU = env_flag("FRUIT_PIPELINE_AUTO_RELEASE_GPU", False)
+FRUIT_ALLOW_JOB_UNLOAD = env_flag("FRUIT_PIPELINE_ALLOW_JOB_UNLOAD", False)
 MAX_UPLOAD_BYTES = int(os.getenv("FRUIT_PIPELINE_MAX_UPLOAD_BYTES", str(1024**3)))
 WORKERS = max(1, int(os.getenv("FRUIT_PIPELINE_JOB_WORKERS", "1")))
 MAX_CAPTURED_CALIBRATION_FRAMES = 300
@@ -566,26 +569,35 @@ def _run_fruit_job(
             _write_job(job_id, status="failed", error=str(exc))
             reporter.emit("job_failed", status="failed", message=str(exc))
     finally:
-        if SAM_AUTO_RELEASE_GPU:
+        # S6: never unload after a job. This path exists only for an explicit,
+        # opt-in rollback and is off by default.
+        if SAM_AUTO_RELEASE_GPU and FRUIT_ALLOW_JOB_UNLOAD:
             unloaded = clear_sam_model_cache()
             if unloaded:
-                logger.info("Released %d SAM model instance(s) after job %s", unloaded, job_id)
+                logger.info("Maintenance rollback released %d SAM model(s) after job %s", unloaded, job_id)
         try:
             import gc
-            import torch
 
             gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
         except Exception:
             pass
 
 
 @app.post("/api/v1/gpu/release")
-def release_gpu_memory() -> dict[str, object]:
-    """Explicitly release cached SAM models and free GPU memory for sequential services."""
+def release_gpu_memory(
+    x_maintenance_token: Annotated[str | None, Header(alias="X-Maintenance-Token")] = None,
+) -> dict[str, object]:
+    """Maintenance-only SAM unload. Requires the maintenance token.
+
+    S6 removed per-job unload; this endpoint exists for a controlled rollback or
+    a planned runtime change, never for steady state.
+    """
+
+    expected = (os.getenv("INFERENCE_MAINTENANCE_TOKEN") or "").strip()
+    if not expected:
+        raise HTTPException(409, "maintenance unload is disabled; set INFERENCE_MAINTENANCE_TOKEN")
+    if x_maintenance_token != expected:
+        raise HTTPException(403, "invalid maintenance token")
     with jobs_lock:
         active_jobs = [
             jid
@@ -605,13 +617,46 @@ def release_gpu_memory() -> dict[str, object]:
 def health() -> dict[str, object]:
     detector_exists = Path(DETECTOR_WEIGHTS).is_file()
     sam_exists = Path(SAM_CHECKPOINT).is_file()
+    cached = cached_model_count()
     return {
         "status": "ok",
-        "models_ready": sam_exists,
+        "models_ready": bool(sam_exists and (cached > 0 or not SAM_PRELOAD)),
         "models": {
             "detector": detector_exists,
             "sam": sam_exists,
+            "sam_resident": cached > 0,
+            "sam_models_cached": cached,
         },
+        "residency": {
+            "preload": SAM_PRELOAD,
+            "unload_after_job": bool(SAM_AUTO_RELEASE_GPU and FRUIT_ALLOW_JOB_UNLOAD),
+        },
+    }
+
+
+@app.get("/healthz")
+def liveness() -> dict[str, object]:
+    """Liveness only. A resident model reload does not restart the container."""
+
+    return {"status": "ok", "role": "sam"}
+
+
+@app.get("/readyz")
+def readiness() -> dict[str, object]:
+    """Readiness: SAM checkpoint present and, when preload is on, resident."""
+
+    detector_exists = Path(DETECTOR_WEIGHTS).is_file()
+    sam_exists = Path(SAM_CHECKPOINT).is_file()
+    resident = cached_model_count() > 0
+    model_ready = bool(sam_exists and (resident or not SAM_PRELOAD))
+    ready = bool(model_ready and detector_exists)
+    return {
+        "status": "ready" if ready else "not-ready",
+        "ready": ready,
+        "model_ready": model_ready,
+        "detector_ready": detector_exists,
+        "sam_resident": resident,
+        "device": DEVICE,
     }
 
 

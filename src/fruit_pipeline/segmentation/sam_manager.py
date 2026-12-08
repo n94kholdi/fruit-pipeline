@@ -458,6 +458,13 @@ def get_sam_model_manager(
     return manager
 
 
+def cached_model_count() -> int:
+    """Number of resident SAM managers in this process."""
+
+    with _MANAGERS_LOCK:
+        return len(_MANAGERS)
+
+
 def clear_sam_model_cache() -> int:
     """Unload all cached managers from GPU/CPU memory and clear references."""
     import gc
