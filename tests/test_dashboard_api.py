@@ -179,26 +179,45 @@ def test_result_payload_exposes_average_and_overlay(tmp_path, monkeypatch):
 
 
 def test_release_gpu_memory_endpoint_unloads_models_when_no_job_is_active(monkeypatch):
+    monkeypatch.setenv("INFERENCE_MAINTENANCE_TOKEN", "test-maintenance-token")
     with dashboard_api.jobs_lock:
         dashboard_api.jobs.clear()
     monkeypatch.setattr(dashboard_api, "clear_sam_model_cache", lambda: 1)
 
-    response = dashboard_api.release_gpu_memory()
+    response = dashboard_api.release_gpu_memory(
+        x_maintenance_token="test-maintenance-token"
+    )
 
     assert response == {"data": {"released": True, "unloaded_models": 1}}
+
+
+def test_release_gpu_memory_endpoint_requires_the_maintenance_token(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+
+    monkeypatch.delenv("INFERENCE_MAINTENANCE_TOKEN", raising=False)
+    with pytest.raises(HTTPException) as exc_info:
+        dashboard_api.release_gpu_memory(x_maintenance_token="anything")
+    assert exc_info.value.status_code == 409
+
+    monkeypatch.setenv("INFERENCE_MAINTENANCE_TOKEN", "test-maintenance-token")
+    with pytest.raises(HTTPException) as exc_info:
+        dashboard_api.release_gpu_memory(x_maintenance_token="wrong")
+    assert exc_info.value.status_code == 403
 
 
 def test_release_gpu_memory_endpoint_rejects_when_job_is_running(tmp_path, monkeypatch):
     import pytest
     from fastapi import HTTPException
 
+    monkeypatch.setenv("INFERENCE_MAINTENANCE_TOKEN", "test-maintenance-token")
     monkeypatch.setattr(dashboard_api, "JOB_DIR", tmp_path)
     with dashboard_api.jobs_lock:
         dashboard_api.jobs.clear()
     dashboard_api._write_job("active-job", status="running")
 
     with pytest.raises(HTTPException) as exc_info:
-        dashboard_api.release_gpu_memory()
+        dashboard_api.release_gpu_memory(x_maintenance_token="test-maintenance-token")
     assert exc_info.value.status_code == 409
 
 
